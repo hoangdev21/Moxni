@@ -1,46 +1,4 @@
 use super::*;
-
-#[test]
-#[ignore = "requires installed CUDA model"]
-fn local_goal() {
-    use plan::{Action, Control, Kind};
-    let items = vec![
-        Control {
-            label: "Tên".into(),
-            kind: Kind::Field,
-        },
-        Control {
-            label: "Ghi nhớ".into(),
-            kind: Kind::Toggle,
-        },
-    ];
-    let result = plan::build(
-        ai::generation(),
-        "Hãy điền \"An\" vào ô tên và đánh dấu ghi nhớ",
-        &items,
-        || Ok(()),
-    );
-    let off = plan::build(
-        ai::generation(),
-        "Hãy bỏ đánh dấu ghi nhớ",
-        &items,
-        || Ok(()),
-    );
-    let click = engine::plan(
-        ai::generation(),
-        r#"{"goal":"Bấm nút Microsoft Excel","options":[[9,"bấm","Word"],[19,"bấm","Microsoft Excel"]]}"#,
-        &[9, 19],
-        Some(vision::fixture_image("Microsoft Excel")),
-    );
-    engine::stop();
-    assert_eq!(click.unwrap().trim(), "[19]");
-    let steps = result.unwrap();
-    assert_eq!(steps.len(), 2);
-    assert_eq!(steps[0].action, Action::Fill("An".into()));
-    assert_eq!(steps[1].action, Action::Set(true));
-    assert_eq!(off.unwrap()[0].action, Action::Set(false));
-}
-
 unsafe extern "system" fn fixture_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_COMMAND && wp == 103 {
@@ -151,39 +109,31 @@ fn form() {
             pid,
         };
         let id = 12345;
-        let (approve, _) = mpsc::channel();
         *STATE.lock().unwrap() = Some(Session {
             id,
-            target,
-            approve,
-            phase: Phase::Executing,
-            text: String::new(),
             hotkey: false,
-            model: false,
+            result: None,
         });
         let task = std::thread::spawn(move || {
             assert!(CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0);
             let result = (|| {
-                let desk = desktop::Desktop::open(target)?;
-                println!("Fixture controls: {:?}", desk.items);
-                let plan = plan::build(
-                    0,
-                    "nhập \"Xin chào\" rồi bật \"Ghi nhớ\" rồi nhấn \"Xem\" chờ \"Đã xem\"",
-                    &desk.items,
-                    || Err("Unexpected model"),
-                )?;
-                let n = desk.run(&plan, id)?;
-                let desk = desktop::Desktop::open(target)?;
-                let chain =
-                    plan::build(0, "bấm Mở rồi bấm Tiếp theo", &desk.items, || {
-                        Err("Unexpected model")
-                    })?;
-                assert_eq!(desk.run(&chain, id)?, 2);
-                let different = plan::build(0, "nhập \"Không ghi đè\"", &desk.items, || {
-                    Err("Unexpected model")
-                })?;
-                assert!(desk.run(&different, id).is_err());
-                Ok::<_, &'static str>(n)
+                for (step, action) in [
+                    serde_json::json!({"action":"click","id":0}),
+                    serde_json::json!({"action":"type","id":0,"text":"Xin chào"}),
+                    serde_json::json!({"action":"click","id":1}),
+                    serde_json::json!({"action":"click","id":2}),
+                    serde_json::json!({"action":"click","id":3}),
+                    serde_json::json!({"action":"click","id":3}),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if step == 0 && desktop::Desktop::open(target)?.focused(0) {
+                        continue;
+                    }
+                    desktop::Desktop::open(target)?.act(id, step + 1, action)?;
+                }
+                Ok::<_, &'static str>(6)
             })();
             CoUninitialize();
             result
@@ -213,7 +163,7 @@ fn form() {
         DestroyWindow(h);
 
         assert!(task.is_finished());
-        assert_eq!(task.join().unwrap(), Ok(3));
+        assert_eq!(task.join().unwrap(), Ok(6));
         assert_eq!(
             String::from_utf16_lossy(&status[..len as usize]),
             "Hoàn tất"
@@ -232,5 +182,6 @@ fn plain_requests() {
         command("hãy giúp tôi nhập An vào Tên"),
         Some("nhập An vào Tên")
     );
-    assert_eq!(command("mở Excel"), None);
+    assert_eq!(command("mở Excel"), Some("mở Excel"));
+    assert!(command("mở Excel, tạo bảng lớp 23CNTT2 gồm STT, MSSV, Họ tên").is_some());
 }

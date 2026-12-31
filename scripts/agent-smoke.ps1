@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([switch]$Live)
+param([switch]$Live,[switch]$RiskTest)
 # Interactive integration test. Uses only its own form and Moxni instance.
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -23,7 +23,7 @@ public static class AgentTest {
 function Get-TestPalette { [AgentTest]::FindWindow('Moxni.Palette.1','Moxni') }
 function Wait-TestCondition([scriptblock]$Condition){
     $watch=[Diagnostics.Stopwatch]::StartNew()
-    while($watch.ElapsedMilliseconds -lt 9000){
+    while($watch.ElapsedMilliseconds -lt 30000){
         [Windows.Forms.Application]::DoEvents()
         if (& $Condition) {return}
         Start-Sleep -Milliseconds 8
@@ -48,6 +48,12 @@ $toggle=[Windows.Forms.CheckBox]::new()
 $toggle.Text='Ghi nhớ'
 $toggle.SetBounds(32,80,150,40)
 $fixture.Controls.AddRange(@($edit,$toggle))
+$button=[Windows.Forms.Button]::new()
+$button.Text="Gửi"
+$button.SetBounds(270,95,105,40)
+$button.Tag=$false
+$button.Add_Click({$button.Tag=$true})
+$fixture.Controls.Add($button)
 $p=$null
 try {
     $fixture.Show()
@@ -72,33 +78,32 @@ try {
         $flag=0
         if(![AgentTest]::GetWindowDisplayAffinity($h,[ref]$flag) -or $flag -ne 17){throw "Live failed"}
     }
-    [void][AgentTest]::SendMessage($field,12,0,'agent list')
-    [void][AgentTest]::PostMessage($field,256,13,0)
-    Wait-TestCondition { (Get-TestResult).Contains("MoxniFixture $PID") }
-    Write-Output (Get-TestResult)
+    if($RiskTest){
+        [void][AgentTest]::SendMessage($field,12,0,'bấm Gửi')
+        [void][AgentTest]::PostMessage($field,256,13,0)
+        Wait-TestCondition { [AgentTest]::FindWindow("#32770","Moxni • Xác nhận") -ne 0 }
+        $prompt=[AgentTest]::FindWindow("#32770","Moxni • Xác nhận")
+        $dialogOwner=0
+        [void][AgentTest]::GetWindowThreadProcessId($prompt,[ref]$dialogOwner)
+        if ($dialogOwner -ne $p.Id -or $button.Tag){throw "Prompt not owned by Moxni or premature click"}
+        [void][AgentTest]::PostMessage($h,786,42,0)
+        Wait-TestCondition { [AgentTest]::FindWindow("#32770","Moxni • Xác nhận") -eq 0 }
+        if ($button.Tag) {throw "Unexpected click after Esc"}
+        Write-Output "Send blocked, confirmation displayed, Esc cancelled."
+        [void][AgentTest]::PostMessage($h,16,0,0)
+        [void]$p.WaitForExit(2500)
+        return
+    }
     $command='nhập Xin chào vào ô Tên rồi bật Ghi nhớ'
     [void][AgentTest]::SendMessage($field,12,0,$command)
     [void][AgentTest]::PostMessage($field,256,13,0)
-    Wait-TestCondition { (Get-TestResult).Contains("MoxniFixture $PID") -or (Get-TestResult).StartsWith('0 bước') }
-    if ($edit.Text -ne '' -or $toggle.Checked) {throw 'Unexpected input before approval'}
-    if($Live){[void][AgentTest]::SendMessage($field,12,0,$command)}else{[void][AgentTest]::PostMessage($field,256,27,0)}
-    Wait-TestCondition { (Get-TestResult).Length -eq 0 }
-    if ($edit.Text -ne '' -or $toggle.Checked) {throw 'Unexpected input after cancel'}
-    [void][AgentTest]::PostMessage($field,256,13,0)
-    Wait-TestCondition { (Get-TestResult).Contains("MoxniFixture $PID") }
-    if (!(Get-TestResult).Contains("PID $PID") -or [AgentTest]::GetForegroundWindow() -ne $h) {throw 'Target changed'}
-    if($Live){
-        Start-Sleep -Milliseconds 300
-        [void][AgentTest]::PostMessage($h,514,0,([int](470*$scale)+65536*[int](330*$scale)))
-    }else{[Windows.Forms.SendKeys]::SendWait('^{ENTER}')}
-    Wait-TestCondition { (Get-TestResult).Contains('Đã xác minh 2/2') }
-    if ($edit.Text -ne 'Xin chào' -or !$toggle.Checked) {throw 'Unexpected form state'}
+    Wait-TestCondition { $edit.Text -eq 'Xin chào' -and $toggle.Checked }
+    Wait-TestCondition { (Get-TestResult).Contains('bước có phản hồi') }
     if($Live){
         if(![AgentTest]::GetWindowDisplayAffinity($h,[ref]$flag) -or $flag -ne 17){throw "Live ended unexpectedly"}
         [void][AgentTest]::PostMessage($h,786,71,0)
-        Write-Output "Agent returned to Live"
     }
-    Write-Output 'Preview, cancel, approval, Unicode typing, checkbox and verification OK.'
+    Write-Output 'Automatic model loop, Unicode typing, checkbox and verification OK.'
     [void][AgentTest]::PostMessage($h,16,0,0)
     if (!$p.WaitForExit(2000)) {throw 'Exit failed'}
 } catch {
@@ -108,6 +113,8 @@ try {
     if ($p -and !$p.HasExited) { $p.Kill(); $p.WaitForExit() }
     $fixture.Dispose()
 }
+
+
 
 
 

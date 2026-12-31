@@ -96,61 +96,19 @@ fn execute(hwnd: HWND, index: usize) {
         return;
     }
     let Some(cmd) = results(hwnd).get(index).copied() else {
-        if apps::opening(&line) {
-            return apps::launch(hwnd, &line);
-        }
         return ai::start(hwnd, false, line.trim());
     };
-    launch_command(hwnd, cmd)
-}
-
-fn launch_command(hwnd: HWND, cmd: &Command) {
-    // Never pass text from the edit box to the shell or search PATH.
-    unsafe {
-        let path = match cmd.target {
-            Target::Inspect => return inspect::start(hwnd),
-            Target::CopyScreen => {
-                ShowWindow(hwnd, SW_HIDE);
-                if let Some(a) = capture::cursor().and_then(capture::monitor) {
-                    capture::copy(hwnd, a);
-                } else {
-                    error("Không xác định được màn hình.")
-                }
-                return;
-            }
-            Target::Uri(uri) => wide(uri),
-            target => {
-                let mut dir = [0u16; 512];
-                let (n, name) = match target {
-                    Target::System(name) => (GetSystemDirectoryW(dir.as_mut_ptr(), 512), name),
-                    _ => (GetWindowsDirectoryW(dir.as_mut_ptr(), 512), "explorer.exe"),
-                };
-                if n == 0 || n >= 512 {
-                    return error("Không tìm thấy thư mục Windows.");
-                }
-                let mut path = dir[..n as usize].to_vec();
-                path.push(b'\\' as u16);
-                path.extend(wide(name));
-                path
-            }
-        };
-        if !live::active() {
+    match cmd.target {
+        Target::Inspect => inspect::start(hwnd),
+        Target::CopyScreen => unsafe {
             ShowWindow(hwnd, SW_HIDE);
-        }
-        let result = ShellExecuteW(
-            null_mut(),
-            w!("open"),
-            path.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-        if result as usize <= 32 {
-            error(&format!(
-                "Không mở được {}. Hãy kiểm tra ứng dụng trên máy.",
-                cmd.title
-            ));
-        }
+            if let Some(a) = capture::cursor().and_then(capture::monitor) {
+                capture::copy(hwnd, a)
+            } else {
+                error("Không xác định được màn hình.")
+            }
+        },
+        _ => agent::start(hwnd, &format!("mở {}", cmd.title)),
     }
 }
 
@@ -576,17 +534,6 @@ fn main() {
                     } else {
                         mic(hwnd)
                     }
-                }
-                continue;
-            }
-            if (msg.hwnd == answer || msg.hwnd == edit)
-                && msg.message == WM_KEYDOWN
-                && msg.wParam == VK_RETURN as usize
-                && GetKeyState(VK_CONTROL as i32) < 0
-                && agent::active()
-            {
-                if msg.lParam & (1 << 30) == 0 {
-                    agent::approve(hwnd);
                 }
                 continue;
             }

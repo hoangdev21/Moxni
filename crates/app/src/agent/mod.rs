@@ -1,22 +1,25 @@
-//! A single UIA worker holds the original COM elements until execution ends.
-//! Only the UI thread may approve a preview. Queued messages carry a generation.
+//! Cancelable, single-worker observe/act loop. COM references never cross threads.
 use super::*;
 use std::{
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Sender},
     },
     time::{Duration, Instant},
 };
 mod desktop;
+mod driver;
+mod excel;
 mod plan;
+mod pointer;
+#[cfg(test)]
+mod tests;
 type Result<T> = std::result::Result<T, &'static str>;
 pub const UPDATE: u32 = WM_APP + 9;
 pub const ESC: i32 = 42;
 const STOP: &str = "Đã dừng do người dùng can thiệp hoặc hết thời gian.";
 static NEXT: AtomicUsize = AtomicUsize::new(1);
-static VERIFIED: AtomicUsize = AtomicUsize::new(0);
+
 static TARGET: Mutex<Option<TargetWindow>> = Mutex::new(None);
 static STATE: Mutex<Option<Session>> = Mutex::new(None);
 #[derive(Clone, Copy)]
@@ -105,6 +108,44 @@ pub fn command(line: &str) -> Option<&str> {
     {
         return Some(goal);
     }
+    let words = moxni_core::normalize(goal);
+    if [
+        "mo ",
+        "open ",
+        "tao ",
+        "click ",
+        "cuon ",
+        "scroll ",
+        "go ",
+        "bam ",
+        "dien ",
+        "xoa ",
+        "gui ",
+        "ghi ",
+        "thanh toan ",
+        "chuyen ",
+        "luu ",
+        "nhan ",
+        "hay ",
+        "chay ",
+        "tim kiem ",
+        "khoi dong ",
+        "chon ",
+        "nhap ",
+        "bat ",
+        "tat ",
+        "wait ",
+        "cho ",
+        "hotkey ",
+        "press ",
+        "excel ",
+    ]
+    .iter()
+    .any(|p| words.starts_with(p))
+        || words == "excel"
+    {
+        return Some(goal);
+    }
     let verb = goal.split_whitespace().next()?.to_lowercase();
     matches!(
         verb.as_str(),
@@ -129,22 +170,24 @@ pub fn command(line: &str) -> Option<&str> {
     .then_some(goal)
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Phase {
-    Planning,
-    Queued,
-    Preview,
-    Executing,
-    Finished,
-}
 struct Session {
     id: usize,
-    target: TargetWindow,
-    approve: Sender<()>,
-    phase: Phase,
-    text: String,
     hotkey: bool,
-    model: bool,
+    result: Option<String>,
+}
+impl TargetWindow {
+    fn current() -> Option<Self> {
+        unsafe {
+            let h = GetForegroundWindow();
+            let mut pid = 0;
+            let thread = GetWindowThreadProcessId(h, &mut pid);
+            (thread != 0 && pid != std::process::id() && h != GetShellWindow()).then_some(Self {
+                handle: h as usize,
+                pid,
+                thread,
+            })
+        }
+    }
 }
 fn running(id: usize) -> bool {
     STATE.lock().unwrap().as_ref().is_some_and(|s| s.id == id)
@@ -153,239 +196,165 @@ pub fn active() -> bool {
     STATE.lock().unwrap().is_some()
 }
 pub fn executing() -> bool {
-    STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|s| s.phase == Phase::Executing)
-}
-pub fn ready() -> bool {
-    STATE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|s| s.phase == Phase::Preview)
+    active()
 }
 pub fn cancel(hwnd: HWND) {
-    let session = STATE.lock().unwrap().take();
-    if let Some(s) = session {
+    let prev = STATE.lock().unwrap().take();
+    if let Some(s) = prev {
+        ai::interrupt();
         if s.hotkey {
             unsafe {
                 UnregisterHotKey(hwnd, ESC);
             }
         }
-        if s.model && s.phase == Phase::Planning {
-            ai::cancel();
+        let thread = CONFIRM.swap(0, Ordering::SeqCst);
+        if thread != 0 {
+            unsafe {
+                EnumThreadWindows(thread as _, Some(close_prompt), 0);
+            }
         }
     }
+}
+static CONFIRM: AtomicUsize = AtomicUsize::new(0);
+unsafe extern "system" fn close_prompt(h: HWND, _: LPARAM) -> i32 {
+    unsafe {
+        let mut c = [0u16; 32];
+        let n = GetClassNameW(h, c.as_mut_ptr(), 32);
+        if String::from_utf16_lossy(&c[..n as usize]) == "#32770" {
+            PostMessageW(h, WM_COMMAND, IDNO as usize, 0);
+        }
+    }
+    1
+}
+fn confirm(prompt: &str) -> Result<()> {
+    unsafe {
+        CONFIRM.store(
+            windows_sys::Win32::System::Threading::GetCurrentThreadId() as usize,
+            Ordering::SeqCst,
+        );
+        let response = MessageBoxW(
+            null_mut(),
+            wide(prompt).as_ptr(),
+            w!("Moxni • Xác nhận"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_TOPMOST | MB_ICONWARNING,
+        );
+        CONFIRM.store(0, Ordering::SeqCst);
+        if response == IDYES { Ok(()) } else { Err(STOP) }
+    }
+}
+fn show(hwnd: HWND, text: &str) {
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        island::expand(hwnd, true);
+        view::animate(hwnd);
+    }
+    ai::display(hwnd, text);
 }
 pub fn interrupt(hwnd: HWND) {
     if active() {
         cancel(hwnd);
-        ai::display(
-            hwnd,
-            "Đã dừng Agent. Những thao tác đã thực hiện vẫn được giữ.",
-        );
+        show(hwnd, STOP)
     }
 }
-
-fn post(handle: usize, id: usize, phase: Phase, text: String) {
-    let mut state = STATE.lock().unwrap();
-    if let Some(s) = state.as_mut()
-        && s.id == id
-    {
-        s.phase = phase;
-        s.text = text;
-        unsafe {
-            PostMessageW(handle as HWND, UPDATE, id, 0);
-        }
-    }
-}
-
 pub fn update(hwnd: HWND, id: usize) {
-    let (done, hotkey, text) = {
+    let Some((key, text)) = ({
         let mut state = STATE.lock().unwrap();
-        let Some(s) = state.as_mut().filter(|s| s.id == id) else {
-            return;
-        };
-        if s.phase == Phase::Queued {
-            s.phase = Phase::Preview;
-        }
-        let value = (s.phase == Phase::Finished, s.hotkey, s.text.clone());
-        if value.0 {
-            state.take();
-        }
-        value
+        state
+            .as_mut()
+            .filter(|s| s.id == id)
+            .and_then(|s| s.result.take().map(|r| (s.hotkey, r)))
+            .inspect(|_| {
+                state.take();
+            })
+    }) else {
+        return;
     };
-    if done && hotkey {
+    if key {
         unsafe {
             UnregisterHotKey(hwnd, ESC);
         }
-        if unsafe { IsWindowVisible(hwnd) } == 0 {
-            reveal(hwnd);
-        }
     }
-    if live::active() {
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                view::animate(hwnd);
-            }
-        }
-        island::expand(hwnd, true);
-    }
-    ai::display(hwnd, &text);
+    show(hwnd, &text);
 }
-
 pub fn start(hwnd: HWND, goal: &str) {
     if active() || ai::active() {
         return;
     }
     if goal.is_empty() {
-        return ai::display(
-            hwnd,
-            "Gọi Moxni từ cửa sổ cần thao tác.\nagent list  •  xem các nhãn\nagent nhập \"An\" vào \"Tên\" rồi bật \"Ghi nhớ\"\nEnter lập kế hoạch. Ctrl + Enter chạy.",
-        );
+        return ai::display(hwnd, "Bạn muốn Moxni làm gì?");
     }
-    let Some(target) = *TARGET.lock().unwrap() else {
-        return ai::display(hwnd, "Hãy mở ứng dụng đích rồi gọi Moxni bằng phím tắt.");
-    };
-    if !live::permits(target.hwnd()) {
-        return ai::display(
-            hwnd,
-            "Hãy chọn cửa sổ trên màn hình Live rồi thử lại khi có ảnh mới.",
-        );
+    let own = !live::active();
+    if own && unsafe { RegisterHotKey(hwnd, ESC, MOD_NOREPEAT, VK_ESCAPE as _) } == 0 {
+        return ai::display(hwnd, "Không giữ được phím Esc.");
     }
-    let (approve, wait) = mpsc::channel();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    VERIFIED.store(0, Ordering::Release);
-    let handle = hwnd as usize;
-    let goal = goal.to_string();
+    let generation = ai::generation();
+    let target = *TARGET.lock().unwrap();
     *STATE.lock().unwrap() = Some(Session {
         id,
-        target,
-        approve,
-        phase: Phase::Planning,
-        text: String::new(),
-        hotkey: false,
-        model: false,
+        hotkey: own,
+        result: None,
     });
-    ai::display(hwnd, "Đang đọc giao diện và lập kế hoạch…  Esc để hủy.");
+    let handle = hwnd as usize;
+    let goal = goal.to_owned();
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        if let Some(t) = target
+            && t.valid().is_ok()
+        {
+            SetForegroundWindow(t.hwnd());
+        }
+    }
     if std::thread::Builder::new()
         .spawn(move || {
             let result = unsafe {
-                if CoInitializeEx(null(), COINIT_MULTITHREADED as u32) < 0 {
-                    Err("Không khởi động được UI Automation.")
+                if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as _) < 0 {
+                    Err("Không mở được COM.")
                 } else {
-                    let value = work(handle, id, target, &goal, wait);
+                    let result = work(id, generation, target, &goal);
                     CoUninitialize();
-                    value
+                    result
                 }
             };
-            let text = result.unwrap_or_else(|reason| {
-                format!(
-                    "{} bước đã xác minh. {reason}",
-                    VERIFIED.load(Ordering::Acquire)
-                )
-            });
-            post(handle, id, Phase::Finished, text);
+            let mut state = STATE.lock().unwrap();
+            if let Some(session) = state.as_mut().filter(|s| s.id == id) {
+                session.result = Some(result.unwrap_or_else(str::to_owned));
+                unsafe {
+                    PostMessageW(handle as HWND, UPDATE, id, 0);
+                }
+            }
         })
         .is_err()
     {
         cancel(hwnd);
-        ai::display(hwnd, "Không tạo được luồng Agent.");
+        show(hwnd, "Không tạo được luồng Agent.")
     }
 }
-
-fn work(
-    handle: usize,
-    id: usize,
-    target: TargetWindow,
-    goal: &str,
-    wait: mpsc::Receiver<()>,
-) -> Result<String> {
-    let desk = desktop::Desktop::open(target)?;
-    let title = target.title();
-    let mut summary = format!("{title}  •  PID {}", target.pid);
-    if goal.eq_ignore_ascii_case("list") {
-        for c in &desk.items {
-            let kind = match c.kind {
-                plan::Kind::Field => "Nhập",
-                plan::Kind::Toggle => "Bật/tắt",
-                plan::Kind::Choice => "Chọn",
-                plan::Kind::Button => "Nút",
-            };
-            summary.push_str(&format!("\n{kind}   {:?}", c.label));
+fn work(id: usize, generation: usize, target: Option<TargetWindow>, goal: &str) -> Result<String> {
+    let check = || {
+        if running(id) && ai::current(generation) {
+            Ok(())
+        } else {
+            Err(STOP)
         }
-        return Ok(summary);
-    }
-    if !running(id) {
-        return Err(STOP);
-    }
-    let generation = ai::generation();
-    let steps = plan::build(generation, goal, &desk.items, || {
-        let mut state = STATE.lock().unwrap();
-        let s = state.as_mut().filter(|s| s.id == id).ok_or(STOP)?;
-        s.model = true;
-        Ok(())
-    })?;
-    summary.push_str(&format!(
-        "\nYêu cầu  {}\nCtrl + Enter để chạy • Esc để hủy",
-        goal
-    ));
-    summary.push_str(&plan::describe(&desk.items, &steps));
-    post(handle, id, Phase::Queued, summary);
-    wait.recv_timeout(Duration::from_secs(90))
-        .map_err(|_| "Bản xem trước đã hết hạn.")?;
-    if target.title() != title {
-        return Err("Tiêu đề cửa sổ đã đổi. Hãy lập lại kế hoạch.");
-    }
-    let count = desk.run(&steps, id)?;
-    let report = if steps
-        .iter()
-        .any(|s| matches!(s.action, plan::Action::Click(_)))
+    };
+    let words = moxni_core::normalize(goal);
+    if words
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|s| s == "excel")
+        || words.starts_with("tao bang ")
     {
-        format!(
-            "Đã thực hiện {count} bước. Giao diện đã thay đổi sau khi bấm. Hãy kiểm tra kết quả cuối."
-        )
-    } else {
-        format!("Đã xác minh {count}/{count} bước.")
-    };
-    Ok(format!("{report}{}", plan::describe(&desk.items, &steps)))
+        let mut host = driver::Spreadsheet::new(goal, check);
+        return driver::run(goal, generation, &mut host, check);
+    }
+    if goal == "list" {
+        let d = desktop::Desktop::open(target.ok_or("Hãy chọn cửa sổ trước.")?)?;
+        let mut out = format!("{} • PID {}", target.unwrap().title(), target.unwrap().pid);
+        for c in &d.items {
+            out.push_str(&format!("\n{:?}   {}", c.kind, c.label))
+        }
+        return Ok(out);
+    }
+    let mut host = plan::WindowsHost::new(id, goal, target);
+    driver::run(goal, generation, &mut host, check)
 }
-
-pub fn approve(hwnd: HWND) {
-    if !ready() || unsafe { GetForegroundWindow() } != hwnd {
-        return;
-    }
-    let own_key = !live::active();
-    if own_key && unsafe { RegisterHotKey(hwnd, ESC, MOD_NOREPEAT, VK_ESCAPE as u32) } == 0 {
-        cancel(hwnd);
-        return ai::display(hwnd, "Không giữ được phím Esc. Đã hủy kế hoạch.");
-    }
-    let (target, tx) = {
-        let mut state = STATE.lock().unwrap();
-        let Some(s) = state.as_mut().filter(|s| s.phase == Phase::Preview) else {
-            unsafe {
-                UnregisterHotKey(hwnd, ESC);
-            }
-            return;
-        };
-        s.phase = Phase::Executing;
-        s.hotkey = own_key;
-        (s.target, s.approve.clone())
-    };
-    if target.valid().is_err() || !live::permits(target.hwnd()) {
-        cancel(hwnd);
-        return ai::display(hwnd, "Cửa sổ đích đã đổi.");
-    }
-    ai::display(hwnd, "Đang chạy. Nhấn Esc để dừng.");
-    unsafe {
-        ShowWindow(hwnd, SW_HIDE);
-        SetForegroundWindow(target.hwnd());
-    }
-    let _ = tx.send(());
-}
-
-#[cfg(test)]
-mod tests;

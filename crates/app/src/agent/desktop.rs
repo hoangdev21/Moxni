@@ -1,6 +1,7 @@
 #![allow(non_upper_case_globals)] // UI Automation identifiers follow the Windows SDK.
 use super::*;
-use plan::{Action, Control, Kind, Step};
+use plan::{Control, Kind};
+use serde_json::{Value, json};
 use windows::Win32::{
     Foundation::{HWND as Window, POINT as Point},
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance as create},
@@ -53,12 +54,19 @@ impl Desktop {
                     Ok(
                         UIA_RadioButtonControlTypeId
                         | UIA_TabItemControlTypeId
-                        | UIA_ListItemControlTypeId,
+                        | UIA_ListItemControlTypeId
+                        | UIA_DataItemControlTypeId
+                        | UIA_TreeItemControlTypeId,
                     ) => Kind::Choice,
                     Ok(
                         UIA_ButtonControlTypeId
                         | UIA_HyperlinkControlTypeId
-                        | UIA_MenuItemControlTypeId,
+                        | UIA_MenuItemControlTypeId
+                        | UIA_SplitButtonControlTypeId
+                        | UIA_ComboBoxControlTypeId
+                        | UIA_HeaderItemControlTypeId
+                        | UIA_MenuControlTypeId
+                        | UIA_ThumbControlTypeId,
                     ) => Kind::Button,
                     _ => continue,
                 };
@@ -80,11 +88,6 @@ impl Desktop {
                 };
                 desk.items.push(Control { label, kind });
                 desk.elements.push(e);
-            }
-            if desk.items.is_empty() {
-                return Err(
-                    "Không thấy phần tử được hỗ trợ. Hãy mở cửa sổ ứng dụng trước khi gọi Moxni.",
-                );
             }
             Ok(desk)
         }
@@ -151,17 +154,6 @@ impl Desktop {
         }
     }
 
-    fn status(&self, text: &str) -> Result<bool> {
-        unsafe {
-            for e in self.children()? {
-                if eligible(&e) && name(&check(e.CachedName())?.to_string()) == text {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
     fn validate(&self, index: usize) -> Result<&Element> {
         let e = &self.elements[index];
         unsafe {
@@ -177,47 +169,7 @@ impl Desktop {
         Ok(e)
     }
 
-    fn matches(&self, step: &Step) -> Result<bool> {
-        let e = self.validate(step.index)?;
-        unsafe {
-            match &step.action {
-                Action::Fill(text) => {
-                    let v: IUIAutomationValuePattern = e
-                        .GetCurrentPatternAs(UIA_ValuePatternId)
-                        .map_err(|_| FIELD)?;
-                    if check(v.CurrentIsReadOnly())?.as_bool() {
-                        return Err(FIELD);
-                    }
-                    let current = check(v.CurrentValue())?.to_string();
-                    if current == *text {
-                        return Ok(true);
-                    }
-                    if !current.is_empty() {
-                        return Err(FIELD);
-                    }
-                    Ok(false)
-                }
-                Action::Set(want) => {
-                    let pattern: IUIAutomationTogglePattern =
-                        check(e.GetCurrentPatternAs(UIA_TogglePatternId))?;
-                    match check(pattern.CurrentToggleState())? {
-                        ToggleState_On => Ok(*want),
-                        ToggleState_Off => Ok(!*want),
-                        _ => Err(CHANGED),
-                    }
-                }
-                Action::Select => {
-                    let pattern: IUIAutomationSelectionItemPattern =
-                        check(e.GetCurrentPatternAs(UIA_SelectionItemPatternId))?;
-                    Ok(check(pattern.CurrentIsSelected())?.as_bool())
-                }
-                Action::Press(expected) => self.status(expected),
-                Action::Click(_) => Ok(false),
-            }
-        }
-    }
-
-    fn click(&self, index: usize, guard: &mut Guard) -> Result<()> {
+    fn click(&self, index: usize, guard: &mut Guard, step: usize) -> Result<()> {
         if !live::permits(self.target.hwnd()) {
             return Err("Ảnh Live quá cũ hoặc cửa sổ đã rời màn hình.");
         }
@@ -245,22 +197,27 @@ impl Desktop {
             let origin = guard.point;
             let dx = p.x - origin.x;
             let dy = p.y - origin.y;
-            let frames = (dx.abs().max(dy.abs()) / 100).clamp(1, 10);
-            for frame in 1..=frames {
+            let cursor =
+                pointer::Pointer::new(&format!("Moxni • {step}  Bấm {}", self.items[index].label))?;
+            let start = Instant::now();
+            loop {
                 guard.check()?;
+                let t = (start.elapsed().as_secs_f32() / 0.38).min(1.);
+                let k = t * t * (3. - 2. * t);
                 let point = POINT {
-                    x: origin.x + dx * frame / frames,
-                    y: origin.y + dy * frame / frames,
+                    x: origin.x + (dx as f32 * k).round() as i32,
+                    y: origin.y + (dy as f32 * k).round() as i32,
                 };
                 if SetCursorPos(point.x, point.y) == 0 {
                     return Err(INPUT_ERROR);
                 }
                 guard.point = point;
-                if frame < frames {
-                    std::thread::sleep(Duration::from_millis(7));
+                cursor.frame(point, 0);
+                if t >= 1. {
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(12));
             }
-            std::thread::sleep(Duration::from_millis(28));
             hit()?;
             self.validate(index)?;
             guard.check()?;
@@ -273,7 +230,15 @@ impl Desktop {
                     },
                 },
             });
-            send(&click)
+            send(&click)?;
+            for pulse in [2, 4, 6, 8, 11, 13] {
+                if !running(guard.id) {
+                    return Err(STOP);
+                }
+                cursor.frame(p, pulse);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(())
         }
     }
 
@@ -290,116 +255,7 @@ impl Desktop {
         out.sort();
         Ok(out)
     }
-
-    // A click is delivered at most once. Re-resolve each requested label from
-    // the new tree, including buttons that did not exist in the initial view.
-    fn clicks(
-        &self,
-        first: usize,
-        more: &[String],
-        guard: &mut Guard,
-        offset: usize,
-    ) -> Result<usize> {
-        let mut next = None;
-        for n in 0..=more.len() {
-            let (desk, index) = match &next {
-                Some((d, i)) => (d, *i),
-                None => (self, first),
-            };
-            let before = desk.labels()?;
-            let title = self.target.title();
-            desk.click(index, guard)?;
-            guard.wait(|| Ok(self.target.title() != title || desk.labels()? != before))?;
-            guard.check()?;
-            VERIFIED.store(offset + n + 1, Ordering::Release);
-            if let Some(label) = more.get(n) {
-                guard.wait(|| {
-                    let fresh = Desktop::open(self.target)?;
-                    let mut ids = fresh
-                        .items
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.kind == Kind::Button && c.label.to_lowercase() == *label)
-                        .map(|(i, _)| i);
-                    let Some(i) = ids.next() else {
-                        return Ok(false);
-                    };
-                    if ids.next().is_some() {
-                        return Err("Nhiều nút trùng tên. Đã dừng.");
-                    }
-                    next = Some((fresh, i));
-                    Ok(true)
-                })?;
-            }
-        }
-        guard.check()?;
-        Ok(offset + more.len() + 1)
-    }
-
-    pub fn run(&self, steps: &[Step], id: usize) -> Result<usize> {
-        let mut guard = Guard::begin(id, self.target)?;
-        // Validate all actions before the first mutation, then check live state again.
-        for step in steps {
-            guard.check()?;
-            if self.matches(step)? && matches!(step.action, Action::Press(_)) {
-                return Err("Nhãn cần chờ đã có sẵn. Hãy chọn một kết quả mới.");
-            }
-        }
-        for (i, step) in steps.iter().enumerate() {
-            guard.check()?;
-            if let Action::Click(more) = &step.action {
-                return self.clicks(step.index, more, &mut guard, i);
-            }
-            if !self.matches(step)? {
-                self.click(step.index, &mut guard)?;
-                if let Action::Fill(text) = &step.action {
-                    let e = self.validate(step.index)?;
-                    let focused = || unsafe {
-                        let f = check(self.ui.GetFocusedElement())?;
-                        check(self.ui.CompareElements(&f, e)).map(|b| b.as_bool())
-                    };
-                    guard.wait(focused)?;
-                    if !self.matches(step)? {
-                        let keys = keyboard(text);
-                        guard.check()?;
-                        if !focused()? {
-                            return Err(CHANGED);
-                        }
-                        guard.check()?;
-                        send(&keys)?;
-                    }
-                }
-                guard.wait(|| match &step.action {
-                    Action::Press(label) => self.status(label),
-                    Action::Fill(text) => unsafe {
-                        let element = self.validate(step.index)?;
-                        let value: IUIAutomationValuePattern =
-                            check(element.GetCurrentPatternAs(UIA_ValuePatternId))?;
-                        let current = check(value.CurrentValue())?.to_string();
-                        if !text.starts_with(&current) {
-                            return Err(WRONG);
-                        }
-                        Ok(&current == text)
-                    },
-                    _ => self.matches(step),
-                })?;
-            } else if matches!(step.action, Action::Press(_)) {
-                return Err("Nhãn đã xuất hiện trước khi nhấn nút. Đã dừng.");
-            }
-            guard.check()?;
-            VERIFIED.store(i + 1, Ordering::Release);
-        }
-        // Later actions can invalidate earlier states, e.g. two radio buttons.
-        for step in steps {
-            if !matches!(step.action, Action::Press(_)) && !self.matches(step)? {
-                return Err(WRONG);
-            }
-        }
-        guard.check()?;
-        Ok(steps.len())
-    }
 }
-
 fn eligible(e: &Element) -> bool {
     unsafe {
         e.CachedIsPassword().is_ok_and(|v| !v.as_bool())
@@ -497,4 +353,185 @@ fn held() -> bool {
     ]
     .into_iter()
     .any(|k| unsafe { GetAsyncKeyState(k as i32) < 0 })
+}
+
+impl Desktop {
+    pub fn focused(&self, index: usize) -> bool {
+        unsafe {
+            self.elements[index]
+                .CurrentHasKeyboardFocus()
+                .is_ok_and(|v| v.as_bool())
+        }
+    }
+    pub fn selected(&self, index: usize) -> Option<bool> {
+        let e = &self.elements[index];
+        unsafe {
+            match self.items[index].kind {
+                Kind::Toggle => e
+                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .ok()?
+                    .CurrentToggleState()
+                    .ok()
+                    .map(|v| v == ToggleState_On),
+                Kind::Choice => e
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .ok()?
+                    .CurrentIsSelected()
+                    .ok()
+                    .map(|v| v.as_bool()),
+                _ => None,
+            }
+        }
+    }
+    pub fn act(&self, id: usize, step: usize, a: &Value) -> Result<Value> {
+        let mut guard = Guard::begin(id, self.target)?;
+        let index = a["id"].as_u64().unwrap_or(u64::MAX) as usize;
+        let action = a["action"].as_str().ok_or(STOP)?;
+        let mut label = String::new();
+        if matches!(action, "click" | "type") {
+            label = self.items.get(index).ok_or(CHANGED)?.label.clone();
+            self.validate(index)?;
+        }
+        if action == "type" {
+            let text = a["text"].as_str().ok_or(FIELD)?;
+            let e = self.validate(index)?;
+            let pattern =
+                unsafe { e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                    .map_err(|_| FIELD)?;
+            if !self.focused(index) || unsafe { check(pattern.CurrentIsReadOnly())? }.as_bool() {
+                return Err(FIELD);
+            }
+            let old = unsafe { check(pattern.CurrentValue())? }.to_string();
+            if old == text {
+                return Ok(json!({"value_match":true}));
+            }
+            if !old.is_empty() {
+                confirm(&format!("Ghi đè nội dung ô {label:?} bằng {text:?}?"))?;
+                guard = Guard::begin(id, self.target)?;
+                self.validate(index)?;
+                if !self.focused(index) || unsafe { check(pattern.CurrentValue())? } != old {
+                    return Err(CHANGED);
+                }
+                // Replace only this exact UIA element. No global Select All.
+                guard.check()?;
+                unsafe {
+                    check(pattern.SetValue(&windows::core::BSTR::from(text)))?;
+                }
+            } else {
+                guard.check()?;
+                if !self.focused(index) {
+                    return Err(CHANGED);
+                }
+                send(&keyboard(text))?;
+            }
+            guard.wait(|| Ok(unsafe { check(pattern.CurrentValue())? } == text))?;
+            return Ok(json!({"field":index,"value_match":true}));
+        }
+        let before = self.labels()?;
+        let title = self.target.title();
+        let focused = unsafe { self.ui.GetFocusedElement().ok() };
+        let selected = if action == "click" {
+            self.selected(index)
+        } else {
+            None
+        };
+        let mut switch = false;
+        match action {
+            "click" => self.click(index, &mut guard, step)?,
+            "scroll" => {
+                guard.check()?;
+                if unsafe { GetAncestor(WindowFromPoint(guard.point), GA_ROOT) }
+                    != self.target.hwnd()
+                {
+                    return Err("Đặt chuột trên vùng cần cuộn rồi thử lại.");
+                }
+                let delta = if a["direction"] == "down" {
+                    -360i32
+                } else {
+                    360
+                };
+                send(&[INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dwFlags: MOUSEEVENTF_WHEEL,
+                            mouseData: delta as _,
+                            ..Default::default()
+                        },
+                    },
+                }])?;
+            }
+            "hotkey" => {
+                let keys: &[u16] = match a["keys"].as_str() {
+                    Some("ctrl+f") => &[VK_CONTROL, VK_F],
+                    Some("tab") => &[VK_TAB],
+                    Some("enter") => &[VK_RETURN],
+                    Some("alt+tab") => {
+                        switch = true;
+                        &[VK_MENU, VK_TAB]
+                    }
+                    Some("ctrl+s") => &[VK_CONTROL, VK_S],
+                    Some("delete") => &[VK_DELETE],
+                    _ => return Err(STOP),
+                };
+                let input = |key: u16, flags| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: key,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                };
+                let events: Vec<_> = keys
+                    .iter()
+                    .map(|k| input(*k, 0))
+                    .chain(keys.iter().rev().map(|k| input(*k, KEYEVENTF_KEYUP)))
+                    .collect();
+                guard.check()?;
+                send(&events)?;
+            }
+            _ => return Err(STOP),
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2500) {
+            if !running(id) {
+                return Err(STOP);
+            }
+            if let Some(new) = TargetWindow::current()
+                && new.handle != self.target.handle
+            {
+                if switch
+                    || new.pid == self.target.pid
+                    || unsafe { GetWindow(new.hwnd(), GW_OWNER) } == self.target.hwnd()
+                {
+                    return Ok(json!({"window_changed":true}));
+                }
+                return Err(STOP);
+            }
+            guard.check()?;
+            if selected.is_some()
+                && self.selected(index) != selected
+                && self.selected(index).is_some()
+            {
+                return Ok(json!({"id":index,"selected":self.selected(index)}));
+            }
+            if !switch && (self.target.title() != title || self.labels()? != before) {
+                return Ok(json!({"ui_changed":true}));
+            }
+            if !switch
+                && action != "scroll"
+                && let Some(old) = &focused
+                && let Ok(new) = unsafe { self.ui.GetFocusedElement() }
+                && unsafe { self.ui.CompareElements(old, &new) }.is_ok_and(|v| !v.as_bool())
+            {
+                return Ok(json!({"focus_changed":true}));
+            }
+            std::thread::sleep(Duration::from_millis(65));
+        }
+        Err(WRONG)
+    }
 }

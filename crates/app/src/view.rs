@@ -123,9 +123,7 @@ pub fn click(hwnd: HWND, x: i32, y: i32) {
     }
     let y = y + s(island::LIFT);
     let inside = |a, b, w, h| (s(a)..s(a + w)).contains(&x) && (s(b)..s(b + h)).contains(&y);
-    if agent::ready() && inside(406, 377, 140, 40) {
-        return agent::approve(hwnd);
-    }
+
     let line = input(hwnd);
     if live::active() || voice::active() || ai::visible(hwnd) {
         return;
@@ -336,7 +334,7 @@ pub fn paint(hwnd: HWND) {
                     258,
                     528,
                     26,
-                    "Hỏi AI hoặc giao việc. Duyệt trước khi bấm và nhập.",
+                    "Hỏi AI hoặc giao việc. Agent tự chạy. Nhấn Esc để dừng.",
                     normal,
                     DIM,
                     DT_CENTER,
@@ -380,11 +378,7 @@ pub fn paint(hwnd: HWND) {
                     0,
                 );
                 label(208, 130, 333, 40, &i.last, small, DIM, DT_RIGHT);
-                hint = if agent::ready() {
-                    "Ctrl + Enter   Chạy     Esc   Dừng Live"
-                } else {
-                    "Màn hình đang chia sẻ    •    F6   Bật / tắt mic"
-                };
+                hint = "Màn hình đang chia sẻ    •    F6   Bật / tắt mic";
                 right = "Esc   Dừng Live".into();
                 if !ai::visible(hwnd) {
                     wave(
@@ -463,7 +457,7 @@ pub fn paint(hwnd: HWND) {
                         520,
                         38,
                         if is_agent {
-                            "Xem trước kế hoạch"
+                            "Giao việc cho Moxni"
                         } else if vision {
                             "Hỏi về màn hình"
                         } else {
@@ -479,7 +473,7 @@ pub fn paint(hwnd: HWND) {
                         520,
                         30,
                         if is_agent {
-                            "Enter để xem kế hoạch • Ctrl + Enter để thực hiện"
+                            "Enter để chạy tự động   •   Esc để dừng"
                         } else if vision {
                             "Enter sẽ chụp màn hình chứa con trỏ."
                         } else {
@@ -490,9 +484,7 @@ pub fn paint(hwnd: HWND) {
                         0,
                     );
                 }
-                hint = if agent::ready() {
-                    "Ctrl + Enter   Chạy kế hoạch       Esc   Hủy"
-                } else if ai::active() || agent::active() {
+                hint = if ai::active() || agent::active() {
                     "Esc   Hủy yêu cầu"
                 } else if ai::visible(hwnd) {
                     "Esc   Đóng kết quả"
@@ -602,12 +594,7 @@ pub fn paint(hwnd: HWND) {
                 block(20, 170, 528, 196, 14, PANEL)
             }
             label(25, 375, 381, 43, hint, small, DIM, 0);
-            if agent::ready() {
-                block(406, 381, 140, 30, 12, ACCENT);
-                label(406, 381, 140, 30, "Chạy kế hoạch", caps, bg, DT_CENTER);
-            } else {
-                label(406, 375, 135, 43, &right, caps, ACCENT, DT_RIGHT);
-            }
+            label(406, 375, 135, 43, &right, caps, ACCENT, DT_RIGHT);
         }
         gp::GdipDeleteGraphics(g);
         BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);

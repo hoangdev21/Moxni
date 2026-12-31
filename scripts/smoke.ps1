@@ -1,4 +1,4 @@
-param([string]$Profile='compact',[switch]$WithAI,[switch]$WithLive)
+param([string]$Profile='compact',[switch]$WithAI,[switch]$WithLive,[switch]$WithExcel)
 $ErrorActionPreference='Stop'
 if (-not ('MoxniTest' -as [type])) {
 Add-Type @"
@@ -74,7 +74,23 @@ try {
         if (![MoxniTest]::GetWindowDisplayAffinity($h,[ref]$flag) -or $flag -ne 0) {throw "Live stop failed"}
         Write-Output "Live screen-only started and stopped"
     }
-    [void][MoxniTest]::SendMessage($edit,12,0,'mở cài đặt')
+    if($WithExcel){
+        $answer=[MoxniTest]::GetDlgItem($h,11)
+        [void][MoxniTest]::SendMessage($edit,12,0,'mở Excel, tạo bảng lớp 23CNTT2 gồm STT, MSSV, Họ tên')
+        [void][MoxniTest]::PostMessage($edit,256,13,0)
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 120
+            [void][MoxniTest]::ReadEdit($answer,13,2048,$buffer)
+            if($buffer.Length -gt 0){break}
+        }while($timer.Elapsed.TotalSeconds -lt 100)
+        Write-Output $buffer.ToString()
+        if(!$buffer.ToString().Contains("Moxni_23CNTT2") -or !$buffer.ToString().Contains("STT | MSSV | Họ tên")){throw "Excel readback failed"}
+        [void][MoxniTest]::PostMessage($h,16,0,0)
+        [void]$p.WaitForExit(3000)
+        return
+    }
+    [void][MoxniTest]::SendMessage($edit,12,0,'cài đặt')
     [void][MoxniTest]::PostMessage($edit,256,40,0)
     Start-Sleep -Milliseconds 280
     $full=[MoxniTest+Rect]::new()
@@ -83,8 +99,10 @@ try {
     if ([MoxniTest]::GetWindowLong($h,-21) -ne 1) {throw 'Arrow navigation failed'}
     [void][MoxniTest]::SendMessage($edit,12,0,'mở Moxni__NoSuchApp__')
     [void][MoxniTest]::PostMessage($edit,256,13,0)
-    Start-Sleep -Milliseconds 120
-    if (![MoxniTest]::IsWindowVisible($h)) {throw 'Invalid command executed'}
+    Start-Sleep -Milliseconds 160
+    [void][MoxniTest]::PostMessage($h,786,42,0)
+    Start-Sleep -Milliseconds 300
+    if (![MoxniTest]::IsWindowVisible($h)) {throw 'Esc did not stop agent'}
     [void][MoxniTest]::PostMessage($edit,256,27,0)
     Start-Sleep -Milliseconds 60
     [void][MoxniTest]::PostMessage($edit,256,27,0)
@@ -141,6 +159,7 @@ try {
 } finally {
     if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
 }
+
 
 
 

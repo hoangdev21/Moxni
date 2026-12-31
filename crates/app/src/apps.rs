@@ -85,30 +85,6 @@ fn resolve<'a>(line: &str, apps: &'a [(String, PathBuf)]) -> Result<&'a Path, St
         )),
     }
 }
-pub fn launch(hwnd: HWND, line: &str) {
-    use std::os::windows::ffi::OsStrExt;
-    let path = match resolve(line, APPS.get_or_init(index)) {
-        Ok(path) => path,
-        Err(e) => return ai::display(hwnd, &e),
-    };
-    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    unsafe {
-        if ShellExecuteW(
-            hwnd,
-            w!("open"),
-            file.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        ) as usize
-            <= 32
-        {
-            ai::display(hwnd, "Không mở được lối tắt này.");
-        } else if !live::active() {
-            ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
 #[test]
 fn shortcuts_only() {
     let apps = vec![
@@ -140,4 +116,62 @@ fn installed_shortcuts() {
         .count();
     println!("Unique {unique} out of {}", entries.len());
     assert!(unique > 0);
+}
+
+pub fn open(name: &str) -> Result<u32, &'static str> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    let key = normalize(name);
+    let command = moxni_core::COMMANDS
+        .iter()
+        .find(|c| normalize(c.title) == key);
+    let dest = unsafe {
+        match command.map(|c| c.target) {
+            Some(Target::System(_) | Target::Explorer) => {
+                let (folder, file) = match command.unwrap().target {
+                    Target::System(file) => (true, file),
+                    _ => (false, "explorer.exe"),
+                };
+                let mut buf = [0u16; 512];
+                let n = if folder {
+                    GetSystemDirectoryW(buf.as_mut_ptr(), 512)
+                } else {
+                    GetWindowsDirectoryW(buf.as_mut_ptr(), 512)
+                };
+                if n == 0 || n >= 512 {
+                    return Err("Thiếu thư mục Windows.");
+                }
+                let mut path = buf[..n as usize].to_vec();
+                path.push(92);
+                path.extend(wide(file));
+                path
+            }
+            Some(Target::Uri(uri)) => wide(uri),
+            Some(_) => return Err("Hãy gọi công cụ này từ menu Moxni."),
+            None => {
+                let path = resolve(&format!("mở {name}"), APPS.get_or_init(index))
+                    .map_err(|_| "Hãy cung cấp tên ứng dụng chính xác trong Start Menu.")?;
+                path.as_os_str().encode_wide().chain([0]).collect()
+            }
+        }
+    };
+    unsafe {
+        let mut args = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as _,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: dest.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        if ShellExecuteExW(&mut args) == 0 {
+            return Err("Không mở được ứng dụng.");
+        }
+        if args.hProcess.is_null() {
+            return Ok(0);
+        }
+        let pid = GetProcessId(args.hProcess);
+        CloseHandle(args.hProcess);
+        Ok(pid)
+    }
 }

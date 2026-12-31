@@ -395,21 +395,6 @@ pub fn send(hwnd: HWND) {
     if q.is_empty() {
         return;
     }
-    if apps::opening(q) && !q.ends_with('?') {
-        s.turn.fetch_add(1, SeqCst);
-        ai::interrupt();
-        ai::clear(hwnd);
-        unsafe {
-            SetWindowTextW(GetDlgItem(hwnd, EDIT_ID), w!(""));
-        }
-        island::expand(hwnd, false);
-        if let moxni_core::voice::Intent::Open(title) = moxni_core::voice::route(q)
-            && let Some(cmd) = search(title).first()
-        {
-            return launch_command(hwnd, cmd);
-        }
-        return apps::launch(hwnd, q);
-    }
     let Some(frame) = s.sample() else {
         ai::display(hwnd, "Chờ khung hình mới rồi nhấn Enter.");
         return;
