@@ -1,0 +1,18 @@
+[package]
+name = "moxni"
+version = "0.6.0"
+edition = "2024"
+
+[dependencies]
+moxni-core = { path = "../core" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Media_Audio","Win32_Graphics_GdiPlus","Win32_Security_Cryptography","Win32_System_JobObjects","Win32_System_Threading",
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_Controls",
+    "Win32_System_SystemInformation", "Win32_System_Com", "Win32_System_DataExchange", "Win32_Graphics_Dwm"
+] }
+
+windows = { version = "0.62.2", default-features = false, features = ["Win32_UI_Accessibility","Win32_System_Com"] }
+serde_json = "1"
+base64 = "0.23"
